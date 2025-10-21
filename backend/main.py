@@ -16,16 +16,61 @@ from backend.scenedetect import scene_detect
 from backend.scenedetect.detectors import ContentDetector
 from backend.inpaint.sttn_inpaint import STTNInpaint, STTNVideoInpaint
 from backend.inpaint.lama_inpaint import LamaInpaint
-from backend.inpaint.video_inpaint import VideoInpaint
 from backend.tools.inpaint_tools import create_mask, batch_generator
 import importlib
 import platform
 import tempfile
 import multiprocessing
-from shapely.geometry import Polygon
+
 import time
 from tqdm import tqdm
+import numpy as np
 
+class FastTextDetector:
+    def __init__(self, roi_ratio_bottom=0.35, min_area=400, min_height=12, max_height_ratio=0.25, min_aspect=2.0):
+        self.roi_ratio_bottom = roi_ratio_bottom
+        self.min_area = min_area
+        self.min_height = min_height
+        self.max_height_ratio = max_height_ratio
+        self.min_aspect = min_aspect
+
+    def __call__(self, img):
+        import time as _time
+        h, w = img.shape[:2]
+        y0 = int(h * (1 - self.roi_ratio_bottom))
+        roi = img[y0:h, :]
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        # Otsu threshold to segment bright subtitle text
+        _, th = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        # Close gaps between characters to form line regions
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3))
+        morph = cv2.morphologyEx(th, cv2.MORPH_CLOSE, kernel, iterations=1)
+        contours, _ = cv2.findContours(morph, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        boxes = []
+        for c in contours:
+            x, y, wc, hc = cv2.boundingRect(c)
+            area = wc * hc
+            if area < self.min_area:
+                continue
+            if hc < self.min_height:
+                continue
+            if hc > int(h * self.max_height_ratio):
+                continue
+            aspect = wc / float(hc) if hc > 0 else 0
+            if aspect < self.min_aspect:
+                continue
+            # Map to full-image coordinates and add small padding
+            y_full = y + y0
+            pad_x = int(0.03 * wc)
+            pad_y = int(0.15 * hc)
+            x1 = max(0, x - pad_x)
+            y1 = max(0, y_full - pad_y)
+            x2 = min(w, x + wc + pad_x)
+            y2 = min(h, y_full + hc + pad_y)
+            boxes.append([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
+        dt_boxes = np.array(boxes, dtype=np.int32)
+        return dt_boxes, 0.0
 
 class SubtitleDetect:
     """
@@ -38,18 +83,22 @@ class SubtitleDetect:
 
     @cached_property
     def text_detector(self):
-        import paddle
-        paddle.disable_signal_handler()
-        from paddleocr.tools.infer import utility
-        from paddleocr.tools.infer.predict_det import TextDetector
-        # 获取参数对象
-        importlib.reload(config)
-        args = utility.parse_args()
-        args.det_algorithm = 'DB'
-        args.det_model_dir = self.convertToOnnxModelIfNeeded(config.DET_MODEL_PATH)
-        args.use_onnx=len(config.ONNX_PROVIDERS) > 0
-        args.onnx_providers=config.ONNX_PROVIDERS
-        return TextDetector(args)
+        try:
+            import paddle
+            paddle.disable_signal_handler()
+            from paddleocr.tools.infer import utility
+            from paddleocr.tools.infer.predict_det import TextDetector
+            # 获取参数对象
+            importlib.reload(config)
+            args = utility.parse_args()
+            args.det_algorithm = 'DB'
+            args.det_model_dir = self.convertToOnnxModelIfNeeded(config.DET_MODEL_PATH)
+            args.use_onnx = len(config.ONNX_PROVIDERS) > 0
+            args.onnx_providers = config.ONNX_PROVIDERS
+            return TextDetector(args)
+        except Exception as e:
+            print(f'PaddleOCR not available or failed to initialize ({e}). Using fast detector.')
+            return FastTextDetector()
 
     def detect_subtitle(self, img):
         dt_boxes, elapse = self.text_detector(img)
@@ -394,18 +443,23 @@ class SubtitleDetect:
         return merged
 
     def compute_iou(self, box1, box2):
-        box1_polygon = self.sub_area_to_polygon(box1)
-        box2_polygon = self.sub_area_to_polygon(box2)
-        intersection = box1_polygon.intersection(box2_polygon)
-        if intersection.is_empty:
+        xmin1, xmax1, ymin1, ymax1 = box1
+        xmin2, xmax2, ymin2, ymax2 = box2
+        inter_xmin = max(xmin1, xmin2)
+        inter_ymin = max(ymin1, ymin2)
+        inter_xmax = min(xmax1, xmax2)
+        inter_ymax = min(ymax1, ymax2)
+        inter_w = max(0, inter_xmax - inter_xmin)
+        inter_h = max(0, inter_ymax - inter_ymin)
+        inter_area = inter_w * inter_h
+        if inter_area == 0:
             return -1
-        else:
-            union_area = (box1_polygon.area + box2_polygon.area - intersection.area)
-            if union_area > 0:
-                intersection_area_rate = intersection.area / union_area
-            else:
-                intersection_area_rate = 0
-            return intersection_area_rate
+        area1 = max(0, (xmax1 - xmin1)) * max(0, (ymax1 - ymin1))
+        area2 = max(0, (xmax2 - xmin2)) * max(0, (ymax2 - ymin2))
+        union_area = area1 + area2 - inter_area
+        if union_area <= 0:
+            return 0
+        return inter_area / union_area
 
     def get_area_max_box_dict(self, sub_frame_no_list_continuous, subtitle_frame_no_box_dict):
         _area_max_box_dict = dict()
@@ -679,6 +733,7 @@ class SubtitleRemover:
         scene_div_points = self.sub_detector.get_scene_div_frame_no(self.video_path)
         continuous_frame_no_list = self.sub_detector.split_range_by_scene(continuous_frame_no_list,
                                                                           scene_div_points)
+        from backend.inpaint.video_inpaint import VideoInpaint
         self.video_inpaint = VideoInpaint(config.PROPAINTER_MAX_LOAD_NUM)
         print('[Processing] start removing subtitles...')
         index = 0
@@ -821,6 +876,29 @@ class SubtitleRemover:
                             break
                         current_frame_index += 1
                         frames_need_inpaint.append(frame)
+                    # Fast path: use LAMA/Telea for short intervals
+                    interval_len = end_frame_index - start_frame_index + 1
+                    if interval_len <= config.STTN_LAMA_FALLBACK_MAX_LEN:
+                        if self.lama_inpaint is None and not config.LAMA_SUPER_FAST:
+                            self.lama_inpaint = LamaInpaint()
+                        for k, f in enumerate(frames_need_inpaint):
+                            idx = start_frame_index + k
+                            if idx in sub_list.keys():
+                                mask = create_mask(self.mask_size, sub_list[idx])
+                                if config.LAMA_SUPER_FAST:
+                                    inpainted_frame = cv2.inpaint(f, mask, 3, cv2.INPAINT_TELEA)
+                                else:
+                                    inpainted_frame = self.lama_inpaint(f, mask)
+                            else:
+                                inpainted_frame = f
+                            self.video_writer.write(inpainted_frame)
+                            print(f'write frame: {start_frame_index + inner_index} with LAMA fast')
+                            inner_index += 1
+                            if self.gui_mode:
+                                self.preview_frame = cv2.hconcat([f, inpainted_frame])
+                        self.update_progress(tbar, increment=len(frames_need_inpaint))
+                        continue
+                    # 1. 获取当前批次使用的mask
                     mask_area_coordinates = []
                     # 1. 获取当前批次的mask坐标全集
                     for mask_index in range(start_frame_index, end_frame_index):
@@ -974,7 +1052,7 @@ if __name__ == '__main__':
     multiprocessing.set_start_method("spawn")
     # 1. 提示用户输入视频路径
     video_path = input(f"Please input video or image file path: ").strip()
-    # 判断视频路径是不是一个目录，是目录的化，批量处理改目录下的所有视频文件
+    # 判断视频路径是不是一个目录，是目录的化，批量处理该目录下的所有视频文件
     # 2. 按以下顺序传入字幕区域
     # sub_area = (ymin, ymax, xmin, xmax)
     # 3. 新建字幕提取对象

@@ -4,7 +4,7 @@ import time
 import cv2
 import numpy as np
 import torch
-from torchvision import transforms
+# removed torchvision.transforms due to missing submodule on Py3.13
 from typing import List
 import sys
 import os
@@ -15,7 +15,15 @@ from backend.inpaint.sttn.auto_sttn import InpaintGenerator
 from backend.inpaint.utils.sttn_utils import Stack, ToTorchFormatTensor
 
 # 定义图像预处理方式
-_to_tensors = transforms.Compose([
+class Compose:
+    def __init__(self, ops):
+        self.ops = ops
+    def __call__(self, x):
+        for op in self.ops:
+            x = op(x)
+        return x
+
+_to_tensors = Compose([
     Stack(),  # 将图像堆叠为序列
     ToTorchFormatTensor()  # 将堆叠的图像转化为PyTorch张量
 ])
@@ -24,17 +32,24 @@ _to_tensors = transforms.Compose([
 class STTNInpaint:
     def __init__(self):
         self.device = config.device
-        # 1. 创建InpaintGenerator模型实例并装载到选择的设备上
+        # enable mixed precision on GPU (DirectML/CUDA) to reduce memory
+        self.use_fp16 = (config.USE_DML or torch.cuda.is_available())
         self.model = InpaintGenerator().to(self.device)
-        # 2. 载入预训练模型的权重，转载模型的状态字典
+        if self.use_fp16:
+            self.model.half()
         self.model.load_state_dict(torch.load(config.STTN_MODEL_PATH, map_location='cpu')['netG'])
-        # 3. # 将模型设置为评估模式
         self.model.eval()
-        # 模型输入用的宽和高
+        # Khôi phục kích thước chuẩn của mô hình để tránh lỗi reshape
         self.model_input_width, self.model_input_height = 640, 120
         # 2. 设置相连帧数
         self.neighbor_stride = config.STTN_NEIGHBOR_STRIDE
         self.ref_length = config.STTN_REFERENCE_LENGTH
+        # Giới hạn số khung tham chiếu để giảm bộ nhớ
+        try:
+            import os as _os
+            self.max_ref_frames = max(1, int(_os.environ.get('VSR_STTN_MAX_REF_FRAMES', '3')))
+        except Exception:
+            self.max_ref_frames = 3
 
     def __call__(self, input_frames: List[np.ndarray], input_mask: np.ndarray):
         """
@@ -110,6 +125,10 @@ class STTNInpaint:
             if i not in neighbor_ids:
                 # 将它添加到参考帧列表
                 ref_index.append(i)
+        # 限制参考帧数量，均匀采样，降低内存占用
+        if len(ref_index) > self.max_ref_frames:
+            step = max(1, len(ref_index) // self.max_ref_frames)
+            ref_index = ref_index[::step][:self.max_ref_frames]
         # 返回参考帧索引列表
         return ref_index
 
@@ -120,6 +139,9 @@ class STTNInpaint:
         frame_length = len(frames)
         # 对帧进行预处理转换为张量，并进行归一化
         feats = _to_tensors(frames).unsqueeze(0) * 2 - 1
+        # 可选使用半精度以减少显存占用
+        if self.use_fp16:
+            feats = feats.half()
         # 把特征张量转移到指定的设备（CPU或GPU）
         feats = feats.to(self.device)
         # 初始化一个与视频长度相同的列表，用于存储处理完成的帧
@@ -145,6 +167,9 @@ class STTNInpaint:
                 pred_feat = self.model.infer(feats[0, neighbor_ids + ref_ids, :, :, :])
                 # 将预测的特征通过解码器生成图片，并应用激活函数tanh，然后分离出张量
                 pred_img = torch.tanh(self.model.decoder(pred_feat[:len(neighbor_ids), :, :, :])).detach()
+                # 转为float以便CPU后处理，避免半精度兼容性问题
+                if self.use_fp16:
+                    pred_img = pred_img.float()
                 # 将结果张量重新缩放到0到255的范围内（图像像素值）
                 pred_img = (pred_img + 1) / 2
                 # 将张量移动回CPU并转为NumPy数组

@@ -2,7 +2,7 @@
 import os
 import cv2
 import numpy as np
-import scipy.ndimage
+# import scipy.ndimage
 from PIL import Image
 
 import torch
@@ -18,6 +18,12 @@ from backend.inpaint.video.model.misc import get_device
 import warnings
 
 warnings.filterwarnings("ignore")
+
+# Optional SciPy import; fallback to OpenCV if unavailable
+try:
+    import scipy.ndimage as ndi
+except Exception:
+    ndi = None
 
 
 def binary_mask(mask, th=0.1):
@@ -49,7 +55,11 @@ def read_mask(mpath, length, size, flow_mask_dilates=8, mask_dilates=5):
 
         # Dilate 8 pixel so that all known pixel is trustworthy
         if flow_mask_dilates > 0:
-            flow_mask_img = scipy.ndimage.binary_dilation(mask_img, iterations=flow_mask_dilates).astype(np.uint8)
+            if ndi is not None:
+                flow_mask_img = ndi.binary_dilation(mask_img, iterations=flow_mask_dilates).astype(np.uint8)
+            else:
+                kernel = np.ones((3, 3), np.uint8)
+                flow_mask_img = cv2.dilate(mask_img, kernel, iterations=flow_mask_dilates).astype(np.uint8)
         else:
             flow_mask_img = binary_mask(mask_img).astype(np.uint8)
         # Close the small holes inside the foreground objects
@@ -58,7 +68,11 @@ def read_mask(mpath, length, size, flow_mask_dilates=8, mask_dilates=5):
         flow_masks.append(Image.fromarray(flow_mask_img * 255))
 
         if mask_dilates > 0:
-            mask_img = scipy.ndimage.binary_dilation(mask_img, iterations=mask_dilates).astype(np.uint8)
+            if ndi is not None:
+                mask_img = ndi.binary_dilation(mask_img, iterations=mask_dilates).astype(np.uint8)
+            else:
+                kernel = np.ones((3, 3), np.uint8)
+                mask_img = cv2.dilate(mask_img, kernel, iterations=mask_dilates).astype(np.uint8)
         else:
             mask_img = binary_mask(mask_img).astype(np.uint8)
         masks_dilated.append(Image.fromarray(mask_img * 255))

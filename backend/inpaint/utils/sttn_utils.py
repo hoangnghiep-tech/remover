@@ -1,5 +1,3 @@
-import matplotlib.patches as patches
-from matplotlib.path import Path
 import io
 import cv2
 import random
@@ -9,10 +7,8 @@ from PIL import Image, ImageOps
 
 import torch
 
-import matplotlib
-from matplotlib import pyplot as plt
-matplotlib.use('agg')
-
+# Remove global matplotlib imports to avoid hard dependency at import time
+# They will be imported lazily inside functions that need them.
 
 class ZipReader(object):
     file_dict = dict()
@@ -154,6 +150,15 @@ def get_random_shape(edge_num=9, ratio=0.7, width=432, height=240):
       points_num, number of points in the Path
       ratio, (0, 1) magnitude of the perturbation from the unit circle, 
     '''
+    try:
+        import matplotlib
+        matplotlib.use('agg')
+        import matplotlib.patches as patches
+        from matplotlib.path import Path
+        from matplotlib import pyplot as plt
+    except Exception as e:
+        raise ImportError("matplotlib is required for get_random_shape but is not installed") from e
+
     points_num = edge_num*3 + 1
     angles = np.linspace(0, 2*np.pi, points_num)
     codes = np.full(points_num, Path.CURVE4)

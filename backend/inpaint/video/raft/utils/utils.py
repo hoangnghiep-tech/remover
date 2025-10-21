@@ -1,7 +1,13 @@
 import torch
 import torch.nn.functional as F
 import numpy as np
-from scipy import interpolate
+# from scipy import interpolate
+
+# Optional SciPy interpolate import; fallback if unavailable
+try:
+    from scipy import interpolate as _scipy_interpolate
+except Exception:
+    _scipy_interpolate = None
 
 
 class InputPadder:
@@ -44,11 +50,21 @@ def forward_interpolate(flow):
     dx = dx[valid]
     dy = dy[valid]
 
-    flow_x = interpolate.griddata(
-        (x1, y1), dx, (x0, y0), method='nearest', fill_value=0)
+    if _scipy_interpolate is not None:
+        flow_x = _scipy_interpolate.griddata(
+            (x1, y1), dx, (x0, y0), method='nearest', fill_value=0)
 
-    flow_y = interpolate.griddata(
-        (x1, y1), dy, (x0, y0), method='nearest', fill_value=0)
+        flow_y = _scipy_interpolate.griddata(
+            (x1, y1), dy, (x0, y0), method='nearest', fill_value=0)
+    else:
+        # Fallback: assign nearest rounded positions directly
+        flow_x = np.zeros((ht, wd), dtype=np.float32)
+        flow_y = np.zeros((ht, wd), dtype=np.float32)
+        xi = np.clip(np.rint(x1).astype(np.int32), 0, wd-1)
+        yi = np.clip(np.rint(y1).astype(np.int32), 0, ht-1)
+        for idx in range(xi.shape[0]):
+            flow_x[yi[idx], xi[idx]] = dx[idx]
+            flow_y[yi[idx], xi[idx]] = dy[idx]
 
     flow = np.stack([flow_x, flow_y], axis=0)
     return torch.from_numpy(flow).float()
