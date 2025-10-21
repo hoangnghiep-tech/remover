@@ -15,7 +15,7 @@ import multiprocessing
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import backend.main
-from backend.tools.common_tools import is_image_file
+from backend.tools.common_tools import is_image_file, is_video_or_image
 
 
 class SubtitleRemoverGUI:
@@ -125,12 +125,14 @@ class SubtitleRemoverGUI:
                       key='-DISPLAY-')],
             # 打开按钮 + 快进快退条
             [sg.Input(key='-FILE-', visible=False, enable_events=True),
+             sg.Input(key='-FOLDER-', visible=False, enable_events=True),
              sg.FilesBrowse(button_text='Open', file_types=((
                             'All Files', '*.*'), ('mp4', '*.mp4'),
                             ('flv', '*.flv'),
                             ('wmv', '*.wmv'),
                             ('avi', '*.avi')),
                             key='-FILE_BTN-', size=(10, 1), font=self.font),
+             sg.FolderBrowse(button_text='Open Folder', target='-FOLDER-', key='-FOLDER_BTN-', size=(12, 1), font=self.font),
              sg.Slider(size=self.horizontal_slider_size, range=(1, 1), key='-SLIDER-', orientation='h',
                        enable_events=True, font=self.font,
                        disable_number_display=True),

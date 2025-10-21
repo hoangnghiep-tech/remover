@@ -1050,14 +1050,55 @@ class SubtitleRemover:
 
 if __name__ == '__main__':
     multiprocessing.set_start_method("spawn")
-    # 1. 提示用户输入视频路径
-    video_path = input(f"Please input video or image file path: ").strip()
-    # 判断视频路径是不是一个目录，是目录的化，批量处理该目录下的所有视频文件
-    # 2. 按以下顺序传入字幕区域
-    # sub_area = (ymin, ymax, xmin, xmax)
-    # 3. 新建字幕提取对象
-    if is_video_or_image(video_path):
-        sd = SubtitleRemover(video_path, sub_area=None)
-        sd.run()
-    else:
-        print(f'Invalid video path: {video_path}')
+    # 1. 提示用户输入视频路径或目录/清单文件
+    video_input = input(f"Please input video/image path, folder, or list file: ").strip()
+
+    def collect_inputs(inp: str):
+        inputs = []
+        # 支持分号分隔的多个路径（Windows GUI 常用格式）
+        if ';' in inp:
+            for p in inp.split(';'):
+                p = p.strip().strip('"')
+                if p:
+                    inputs.append(p)
+        elif os.path.isdir(inp):
+            # 如果是目录，递归收集目录下的所有视频/图片
+            for root, _, files in os.walk(inp):
+                for name in files:
+                    path = os.path.join(root, name)
+                    try:
+                        if is_video_or_image(path):
+                            inputs.append(path)
+                    except Exception:
+                        continue
+        elif os.path.isfile(inp) and os.path.splitext(inp)[-1].lower() == '.txt':
+            # 如果是txt清单文件，每行一个路径
+            try:
+                with open(inp, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        p = line.strip().strip('"')
+                        if p:
+                            inputs.append(p)
+            except Exception as e:
+                print(f'Failed to read list file: {e}')
+        else:
+            inputs.append(inp)
+        # 去重并过滤非法
+        dedup = []
+        seen = set()
+        for p in inputs:
+            if p not in seen:
+                seen.add(p)
+                dedup.append(p)
+        return dedup
+
+    # 2. 批量处理输入
+    targets = collect_inputs(video_input)
+    if not targets:
+        print(f'Invalid input: {video_input}')
+    for path in targets:
+        if is_video_or_image(path):
+            sd = SubtitleRemover(path, sub_area=None)
+            sd.run()
+        else:
+            print(f'Invalid video path: {path}')
